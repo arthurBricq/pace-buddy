@@ -1,9 +1,19 @@
 I am the main developer of this application. I am a self-trained runner, and I use data science and LLMs to improve my
 running performance and get better help with training decisions.
 
-This project supports that workflow, with the goal of becoming useful for other runners too.
+This is a personal project built for my own running and learning. The current aim is to make it useful and dependable
+for me and for close friends, with no current plan to commercialize it or operate a public service. If it becomes useful to others later,
+I will decide on that direction separately.
 
-# Product Direction
+# Project Direction
+
+Prioritize my own training workflow, concrete bugs, data integrity, reliable recovery, and low maintenance. Track
+actionable findings in GitHub issues and prefer focused, incremental fixes. Keep engineering proportionate to actual
+needs; public-launch preparation, growth, monetization, and infrastructure for hypothetical scale are outside the
+current roadmap.
+
+Fly.io remains a supported way to run my personal instance. Personal use includes hosted use, not just local
+development. Keep deployment and redeployment support available; changing project scope does not request a shutdown.
 
 The primary product experience is the **Running Coach**: a persistent, contextual AI coach that understands the user's
 Strava history, profile, goals, training context, and prior coaching conversation.
@@ -47,11 +57,14 @@ Training insights are persisted for review. They are not converted into standalo
 - Frontend: React + TypeScript compiled with Vite.
 - Storage: SQLite, initialized directly at startup without a migration framework.
 - Data source: Strava API. Synced Strava data is cached in SQLite to avoid unnecessary API calls.
-- Strava compliance is a priority. Be careful with data retention, deletion, webhook behavior, and API usage.
+- Protect private athlete data and credentials in both local and hosted use. Keep data retention, deletion, webhook
+  behavior, and API usage in view; provider constraints are documented in `COMPLIANCE.md`. Personal scope does not
+  establish an exemption from provider terms.
 - Authentication and account linking use Strava OAuth only; there is no local password or passkey flow.
 - LLM model listing and model cost tiers are shared infrastructure under `/api/llm/*`, not a chat feature.
 
 # Development Mode
 
-This project is under active development. For database changes, you can assume the local database can be dropped and
-rebuilt from scratch. Do not add migration machinery unless the user explicitly asks for production migration support.
+This project is under active development. For database changes, a disposable local development database can be dropped
+and rebuilt from scratch. Preserve my personal training history and the hosted database unless I explicitly request a
+reset. Do not add migration machinery unless I explicitly ask for it.

@@ -1,29 +1,33 @@
-# Compliance Notes
+# Data And Provider Notes
 
-This document is a public-readiness checklist, not legal advice. Review the current Strava API Agreement, Strava API
-Policy, privacy requirements, and the selected LLM provider terms before operating Pace Buddy for external users.
+Pace Buddy is a personal running and learning project, with no current plan to commercialize it or operate a public
+service. These notes record data-handling and provider constraints relevant to that personal workflow, whether it runs
+locally or on Fly.io. Any expansion beyond personal use is a separate decision.
+
+Personal scope does not establish an exemption from provider terms. Keep factual constraints documented and track
+concrete engineering work in issues alongside the rest of the personal backlog.
 
 Sources reviewed on June 30, 2026:
 
 - https://www.strava.com/legal/api
 - https://www.strava.com/legal/api_policy
 
-## Current Compliance Risk
+## Strava Data And AI
 
 Pace Buddy uses Strava-derived activity data to build prompts and tool results for LLM-powered coaching and training
-insights. Strava's current API Policy should be reviewed carefully before this feature is made available to external
-users. As of the June 1, 2026 policy version reviewed during this cleanup, the policy contains explicit restrictions on
-using Strava API data in AI applications, including model input, grounding, context windows, embeddings, prompts,
-training, and fine-tuning.
+insights. As of the June 1, 2026 policy version reviewed during the June cleanup, the policy contains explicit
+restrictions on using Strava API data in AI applications, including model input, grounding, context windows,
+embeddings, prompts, training, and fine-tuning.
 
-Do not treat the repository as cleared for public production use until this has been resolved. Practical options may
-include changing the product design, obtaining explicit permission, using only user-provided non-Strava context for LLM
-features, or otherwise aligning the implementation with Strava's current developer terms.
+These notes do not establish permission for the existing AI integration. Options to resolve the data-use question
+include obtaining explicit permission, changing the data source or feature design, or using only user-provided
+non-Strava context for LLM features. Keep this constraint visible without treating the project as a commercial-launch
+roadmap.
 
 ## Data Use Intent
 
-The app is designed for a user to analyze their own running history. It does not provide a social feed, leaderboard,
-public athlete comparison, or Strava-like network features.
+The app is designed around the maintainer's own running history, training decisions, and learning. It does not provide
+a social feed, leaderboard, public athlete comparison, or Strava-like network features.
 
 Strava data is used for:
 
@@ -33,14 +37,14 @@ Strava data is used for:
 - Interval parsing and workout review.
 - Training-block summaries.
 - MAS estimation from race-tagged activities.
-- Running Coach context and coach tools, subject to the compliance risk above.
+- Running Coach context and coach tools, subject to the provider constraint above.
 
 ## Retention And Deletion
 
 The app caches synced Strava data in SQLite to avoid unnecessary API calls and to power analysis features.
 
-Before public operation, verify that retention behavior matches the current Strava developer requirements. As of the
-June 1, 2026 API Policy reviewed during this cleanup, those requirements include:
+Retention and deletion behavior belong in the engineering backlog for personal use too. The June 1, 2026 API Policy
+reviewed during the June cleanup recorded these requirements:
 
 - Cached Strava data must not be retained longer than seven days unless the applicable terms allow it.
 - Activity deletion events must be reflected within forty-eight hours.
@@ -55,7 +59,7 @@ June 1, 2026 API Policy reviewed during this cleanup, those requirements include
 The LLM provider currently receives prompt context assembled by the backend. That context can include Strava-derived
 training summaries and, through coach tools, detailed session descriptions.
 
-Before any public launch:
+For the personal AI workflow:
 
 - Confirm whether this usage is permitted by Strava's current terms.
 - Confirm the LLM provider's data-use and retention settings.
@@ -74,15 +78,14 @@ or deployment secret stores:
 - `OPENROUTER_API_KEY`
 - `ADMIN_STRAVA_ID`
 
-The Strava webhook verification token that was previously committed in `fly.toml` should be rotated before the
-repository is made public.
+Review the rotation status of the Strava webhook verification token previously committed in `fly.toml`; personal use
+does not make an exposed credential safe.
 
-## Public Release Checklist
+## Practical Follow-Up
 
-- Current Strava terms reviewed and product behavior adjusted where needed.
-- Webhook verification token rotated.
-- Production secrets moved to the deployment secret store.
-- Local databases and recovered backups removed from the working tree.
-- Data deletion behavior tested for Strava disconnect, Strava deauthorization, and activity deletion webhooks.
-- LLM data sharing documented in user-facing privacy terms.
-- A repository license chosen before accepting outside contributions.
+Track recovery, missed deletion/deauthorization, and cleanup of affected derived data in
+[recovery issue #11](https://github.com/arthurBricq/pace-buddy/issues/11). Keep credentials in local ignored files or the
+hosting secret store, and keep personal databases and backups out of shared archives.
+
+If the maintainer later chooses to serve other people, revisit provider permission, consent and privacy documentation,
+support, and licensing for that new scope.

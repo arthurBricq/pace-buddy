@@ -1,11 +1,15 @@
 # Pace Buddy
 
-Pace Buddy is a Strava-connected training analysis app for self-coached runners. It combines activity sync, interval
-workout parsing, training-block reviews, and a persistent Running Coach that can use stored training context when
-answering.
+Pace Buddy is my personal training analysis and running-coach project. I use it to explore my own Strava history,
+understand workouts, and get help with training decisions. It combines activity sync, interval workout parsing,
+training-block reviews, and a persistent Running Coach that can use stored training context when answering.
 
-The project is in active development. It is useful as a personal training tool today, but it still needs a policy,
-security, and product-readiness pass before it should be operated as a public service.
+The current focus is making the tool useful and dependable for my own training, and learning along the way. There is
+no current plan to commercialize it or operate a public service. If it becomes useful enough to share more broadly,
+that will be a separate decision.
+
+Personal use can run locally or on Fly.io. Hosting and redeployment remain supported; this direction does not mean
+retiring the hosted instance.
 
 ## What It Does
 
@@ -46,8 +50,8 @@ Core backend crates:
 - [Interval model](doc/interval-model.md): design notes for interval parsing and workout modeling.
 - [Coach suggested sessions plan](doc/coach-suggested-sessions-plan.md): planning notes for coach-driven session
   suggestions.
-- [Compliance notes](COMPLIANCE.md): public-readiness checklist for Strava data, AI usage, retention, and deletion.
-- [Roadmap](ROADMAP.md): near-term known gaps and planned product work.
+- [Data and provider notes](COMPLIANCE.md): constraints around Strava data, AI usage, retention, and deletion.
+- [Roadmap](ROADMAP.md): fixes and improvements for the personal training workflow.
 - [Security policy](SECURITY.md): how to handle vulnerabilities, secrets, and private athlete data.
 
 ## Local Development
@@ -136,11 +140,11 @@ Main backend environment variables:
 
 Use `.env.example` as the source of truth for local variable names and expected formats.
 
-## Deployment
+## Personal Deployment
 
-The repository includes a Dockerfile and a manual Fly.io deployment workflow.
+The repository includes a Dockerfile and a manual Fly.io deployment workflow for the hosted personal instance.
 
-Production secrets should be set through the deployment platform, not committed to Git:
+Hosted secrets should be set through the deployment platform, not committed to Git:
 
 ```bash
 fly secrets set JWT_SECRET=...
@@ -153,15 +157,17 @@ fly secrets set ADMIN_STRAVA_ID=...
 
 The Fly workflow is manual (`workflow_dispatch`) and uses `FLY_API_TOKEN` from GitHub Actions secrets.
 
-## Public Release Status
+## Current Priorities
 
-Before making this repository public or inviting external users, complete these items:
+Work is guided by concrete issues and my own use of the app:
 
-- Rotate the Strava webhook verification token that was previously committed in `fly.toml`.
-- Review `COMPLIANCE.md` against the current Strava API Agreement and API Policy.
-- Decide on a repository license and add a `LICENSE` file if external use or contributions should be allowed.
-- Remove local scratch files from the working tree (`fix.sh`, one-off SQL files, local databases, recovered backups).
-- Confirm CI is green on a clean checkout.
+- Recover reliably after downtime, restarts, and redeployments without losing training history or requiring a full
+  refresh: [recovery issue #11](https://github.com/arthurBricq/pace-buddy/issues/11).
+- Improve the accuracy and usefulness of workout analysis and the Running Coach.
+- Keep the app easy to maintain, with changes sized to the personal workflow.
+
+Privacy, credentials, and provider constraints still matter for personal use; see `SECURITY.md` and `COMPLIANCE.md`.
+Public-service and commercial plans are deferred rather than assumed prerequisites for routine development.
 
 ## License
 
