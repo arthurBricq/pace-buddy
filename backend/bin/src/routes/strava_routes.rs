@@ -7,17 +7,13 @@ use storage::Storage;
 use uuid::Uuid;
 
 use crate::errors::AppError;
-use crate::helpers::activity_sync_helper::{
-    spawn_post_sync_interval_parsing, sync_user_activities,
-};
+use crate::helpers::activity_sync_helper::spawn_user_sync;
 use crate::helpers::invite_code_helper::{
     hash_invite_code, invite_code_is_valid_for_redemption, normalize_invite_code,
 };
-use crate::helpers::strava_token_helper::get_valid_access_token;
 use crate::middleware::AuthenticatedUser;
 use crate::state::AppState;
-use domain::{DomainError, StravaToken};
-use strava_client::conversions::strava_activity_to_domain;
+use domain::{DomainError, StravaToken, StravaWebhookEvent};
 
 /// Starts a Strava OAuth flow for an already-authenticated app user who wants
 /// to attach (or re-attach) their Strava account.
@@ -208,22 +204,8 @@ pub async fn callback(app: web::Data<AppState>, query: web::Query<CallbackQuery>
                 return redirect_with_error(frontend, &format!("Failed to save token: {e}"));
             }
 
-            let should_start_initial_sync =
-                match app.storage.get_latest_activity_start(user_id).await {
-                    Ok(None) => true,
-                    Ok(Some(_)) => false,
-                    Err(e) => {
-                        log::warn!(
-                            "Could not determine if initial sync should start for user {}: {}",
-                            user_id,
-                            e
-                        );
-                        false
-                    }
-                };
-            if should_start_initial_sync {
-                start_background_initial_sync(app.clone(), user_id);
-            }
+            // Full import for a new link, incremental catch-up otherwise.
+            spawn_user_sync(app.clone(), user_id);
 
             log::info!("Strava linked successfully for user {user_id}, redirecting to frontend");
             HttpResponse::Found()
@@ -262,7 +244,6 @@ async fn handle_strava_login_callback(
     token_resp: strava_client::types::TokenResponse,
 ) -> HttpResponse {
     let frontend = &app.frontend_url;
-    let mut created_new_user = false;
 
     let user_id = match app.storage.get_strava_token_by_athlete_id(athlete_id).await {
         Ok(existing) => existing.user_id,
@@ -328,7 +309,6 @@ async fn handle_strava_login_callback(
                     &format!("Failed to create user: {e}"),
                 );
             }
-            created_new_user = true;
             user.id
         }
     };
@@ -350,9 +330,8 @@ async fn handle_strava_login_callback(
         );
     }
 
-    if created_new_user {
-        start_background_initial_sync(app.clone(), user_id);
-    }
+    // Full import for a new account, incremental catch-up on every later login.
+    spawn_user_sync(app.clone(), user_id);
 
     let jwt = match app.jwt.create_token(user_id) {
         Ok(v) => v,
@@ -389,45 +368,6 @@ fn redirect_with_error_to(frontend_url: &str, path: &str, message: &str) -> Http
     HttpResponse::Found()
         .append_header(("Location", format!("{frontend_url}{path}?error={encoded}")))
         .finish()
-}
-
-fn start_background_initial_sync(app: web::Data<AppState>, user_id: Uuid) {
-    tokio::spawn(async move {
-        if !app.try_begin_activities_sync(user_id).await {
-            log::info!(
-                "Initial background sync skipped for user {} because another sync is already running",
-                user_id
-            );
-            return;
-        }
-
-        log::info!(
-            "Starting initial background Strava sync for user {}",
-            user_id
-        );
-        let result = sync_user_activities(&app, user_id, None, None).await;
-
-        match result {
-            Ok(outcome) => {
-                app.mark_activities_sync_finished(user_id).await;
-                log::info!(
-                    "Initial background Strava sync complete for user {}: {} activities",
-                    user_id,
-                    outcome.synced
-                );
-                spawn_post_sync_interval_parsing(app.clone(), user_id, outcome.strava_ids);
-            }
-            Err(e) => {
-                app.mark_activities_sync_failed(user_id, e.to_string())
-                    .await;
-                log::error!(
-                    "Initial background Strava sync failed for user {}: {}",
-                    user_id,
-                    e
-                );
-            }
-        }
-    });
 }
 
 pub async fn disconnect(
@@ -524,7 +464,6 @@ pub struct WebhookEvent {
     pub owner_id: i64,       // athlete id
     #[allow(dead_code)]
     pub subscription_id: i64,
-    #[allow(dead_code)]
     pub event_time: i64,
     #[serde(default)]
     pub updates: HashMap<String, serde_json::Value>,
@@ -543,98 +482,28 @@ pub async fn webhook_event(
     );
 
     let event = body.into_inner();
-    let app = state.clone();
+    let stored = StravaWebhookEvent {
+        object_type: event.object_type,
+        object_id: event.object_id,
+        aspect_type: event.aspect_type,
+        owner_id: event.owner_id,
+        event_time: event.event_time,
+        updates_json: serde_json::to_string(&event.updates).unwrap_or_else(|_| "{}".into()),
+    };
 
-    tokio::spawn(async move {
-        if let Err(e) = handle_webhook_event(event, app).await {
-            log::error!("Webhook event handler error: {e}");
-        }
-    });
-
-    HttpResponse::Ok().finish()
-}
-
-async fn handle_webhook_event(
-    event: WebhookEvent,
-    app: web::Data<AppState>,
-) -> Result<(), DomainError> {
-    // Look up the user by Strava athlete id
-    let token = app
-        .storage
-        .get_strava_token_by_athlete_id(event.owner_id)
-        .await?;
-    let user_id = token.user_id;
-
-    match (event.object_type.as_str(), event.aspect_type.as_str()) {
-        ("activity", "create") | ("activity", "update") => {
-            log::info!(
-                "Webhook: syncing activity {} for user {}",
-                event.object_id,
-                user_id
-            );
-            let access_token =
-                get_valid_access_token(&app.storage, &app.strava_client, user_id).await?;
-            let strava_activity = app
-                .strava_client
-                .get_activity(&access_token, event.object_id)
-                .await?;
-            let domain_activity = strava_activity_to_domain(&strava_activity, user_id);
-            app.storage.upsert_activities(&[domain_activity]).await?;
-            if let Some(mas_kmh) = app.recompute_user_mas_from_races(user_id).await? {
-                log::info!(
-                    "Webhook: recomputed MAS after activity upsert user={} mas_kmh={:.4}",
-                    user_id,
-                    mas_kmh
-                );
+    // Persist before acknowledging: if this fails Strava gets a 500 and
+    // redelivers, instead of the event being lost after a 200.
+    match state.storage.enqueue_strava_webhook_event(&stored).await {
+        Ok(inserted) => {
+            if !inserted {
+                log::info!("Webhook event already queued (Strava redelivery), ignoring duplicate");
             }
-            log::info!(
-                "Webhook: activity {} synced for user {}",
-                event.object_id,
-                user_id
-            );
+            state.webhook_events.notify_one();
+            HttpResponse::Ok().finish()
         }
-        ("activity", "delete") => {
-            log::info!(
-                "Webhook: deleting activity {} for user {}",
-                event.object_id,
-                user_id
-            );
-            app.storage
-                .delete_activity_by_strava_id(event.object_id, user_id)
-                .await?;
-            if let Some(mas_kmh) = app.recompute_user_mas_from_races(user_id).await? {
-                log::info!(
-                    "Webhook: recomputed MAS after activity delete user={} mas_kmh={:.4}",
-                    user_id,
-                    mas_kmh
-                );
-            }
-            log::info!(
-                "Webhook: activity {} deleted for user {}",
-                event.object_id,
-                user_id
-            );
-        }
-        ("athlete", "update") => {
-            // Check if this is a deauthorization event
-            if event.updates.get("authorized").and_then(|v| v.as_str()) == Some("false") {
-                log::info!(
-                    "Webhook: athlete {} deauthorized, cleaning up user {}",
-                    event.owner_id,
-                    user_id
-                );
-                app.storage.delete_strava_data(user_id).await?;
-                log::info!("Webhook: strava data deleted for user {}", user_id);
-            }
-        }
-        _ => {
-            log::debug!(
-                "Webhook: ignoring event {}:{}",
-                event.object_type,
-                event.aspect_type
-            );
+        Err(e) => {
+            log::error!("Failed to persist webhook event: {e}");
+            HttpResponse::InternalServerError().finish()
         }
     }
-
-    Ok(())
 }

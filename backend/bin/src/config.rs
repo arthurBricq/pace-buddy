@@ -25,6 +25,10 @@ pub struct Config {
     /// Verification token for Strava webhook subscription validation.
     /// Env: `STRAVA_WEBHOOK_VERIFY_TOKEN`. `None` disables webhook setup.
     pub strava_webhook_verify_token: Option<String>,
+    /// Allow this instance to delete a webhook subscription that points at a
+    /// different callback URL (Strava allows one per application).
+    /// Env: `STRAVA_WEBHOOK_REPLACE_EXISTING=true`. Default: false.
+    pub strava_webhook_replace_existing: bool,
     /// Unified base URL that derives defaults for `frontend_url` and `strava_redirect_uri`.
     /// Env: `BASE_URL`.
     pub base_url: Option<String>,
@@ -84,6 +88,9 @@ impl Config {
                     .filter(|s| !s.is_empty())
             }),
             strava_webhook_verify_token: env::var("STRAVA_WEBHOOK_VERIFY_TOKEN").ok(),
+            strava_webhook_replace_existing: env::var("STRAVA_WEBHOOK_REPLACE_EXISTING")
+                .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
+                .unwrap_or(false),
             base_url,
             admin_strava_athlete_id: env::var("ADMIN_STRAVA_ID")
                 .ok()

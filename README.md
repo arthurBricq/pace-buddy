@@ -47,6 +47,8 @@ Core backend crates:
 ## Documentation
 
 - [AI coach data inputs](doc/ai-coach-data-inputs.md): what the Running Coach can see automatically and through tools.
+- [Strava sync recovery](doc/strava-sync-recovery.md): webhook queue, checkpointed reconciliation, status, and
+  backup/restore for the hosted instance.
 - [Interval model](doc/interval-model.md): design notes for interval parsing and workout modeling.
 - [Coach suggested sessions plan](doc/coach-suggested-sessions-plan.md): planning notes for coach-driven session
   suggestions.
@@ -133,6 +135,7 @@ Main backend environment variables:
 - `BASE_URL`
 - `OPENROUTER_API_KEY`
 - `STRAVA_WEBHOOK_VERIFY_TOKEN`
+- `STRAVA_WEBHOOK_REPLACE_EXISTING` (default `false`; see [sync recovery](doc/strava-sync-recovery.md#webhook-subscription))
 - `ADMIN_STRAVA_ID`
 - `QUOTA_MARKUP_RATIO`
 - `HOST`

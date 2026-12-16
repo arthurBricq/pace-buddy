@@ -1,9 +1,23 @@
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, Utc};
 use domain::{DomainError, StravaToken};
 use std::sync::Arc;
 use storage::{SqliteStorage, Storage};
 use strava_client::StravaClient;
+use tokio::sync::Mutex;
 use uuid::Uuid;
+
+/// Serializes token refreshes. Strava rotates refresh tokens, so two
+/// concurrent refreshes (webhook worker, reconciliation, a page load) could
+/// otherwise race and persist a stale refresh token. A single lock is plenty
+/// for a personal instance.
+static REFRESH_LOCK: Mutex<()> = Mutex::const_new(());
+
+/// Refresh slightly before the real expiry so a token never expires mid-sync.
+const EXPIRY_MARGIN_SECONDS: i64 = 60;
+
+fn needs_refresh(token: &StravaToken) -> bool {
+    Utc::now() + Duration::seconds(EXPIRY_MARGIN_SECONDS) >= token.expires_at
+}
 
 /// Get a valid (non-expired) access token for the user.
 /// Automatically refreshes if expired.
@@ -13,8 +27,16 @@ pub async fn get_valid_access_token(
     user_id: Uuid,
 ) -> Result<String, DomainError> {
     let token = storage.get_strava_token(user_id).await?;
+    if !needs_refresh(&token) {
+        return Ok(token.access_token);
+    }
 
-    if !token.is_expired() {
+    let _guard = REFRESH_LOCK.lock().await;
+
+    // Another task may have refreshed while we waited: re-read the persisted
+    // token and only refresh if it is still expired.
+    let token = storage.get_strava_token(user_id).await?;
+    if !needs_refresh(&token) {
         return Ok(token.access_token);
     }
 

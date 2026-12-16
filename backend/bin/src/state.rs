@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use crate::adapters::coach_memory_store_adapter::CoachMemoryStorageAdapter;
@@ -9,18 +9,11 @@ use domain::DomainError;
 use llm::open_router::OpenRouterClient;
 use storage::{SqliteStorage, Storage};
 use strava_client::StravaClient;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 use uuid::Uuid;
 
 /// Helpers related to intervals
 pub(crate) mod intervals;
-
-#[derive(Clone, Debug)]
-pub enum ActivitiesSyncStatus {
-    Running,
-    Finished,
-    Failed(String),
-}
 
 pub type AppCoachMemory = CoachMemoryService<CoachMemoryStorageAdapter>;
 
@@ -35,8 +28,11 @@ pub struct AppState {
     pub admin_strava_athlete_id: Option<i64>,
     pub quota_markup_ratio: f64,
     pub mas_estimator: Arc<LastRaceEstimator>,
+    /// Users with a sync currently running in this process. Durable sync
+    /// progress and failures live in the `strava_sync_state` table.
     pub syncing_activity_users: Arc<Mutex<HashSet<Uuid>>>,
-    pub activity_sync_statuses: Arc<Mutex<HashMap<Uuid, ActivitiesSyncStatus>>>,
+    /// Wakes the webhook worker when a new event has been persisted.
+    pub webhook_events: Arc<Notify>,
 }
 
 impl AppState {
@@ -60,50 +56,21 @@ impl AppState {
     }
 
     pub async fn try_begin_activities_sync(&self, user_id: Uuid) -> bool {
-        let mut syncing = self.syncing_activity_users.lock().await;
-        if syncing.contains(&user_id) {
-            return false;
-        }
-        syncing.insert(user_id);
-        drop(syncing);
-
-        let mut statuses = self.activity_sync_statuses.lock().await;
-        statuses.insert(user_id, ActivitiesSyncStatus::Running);
-        true
+        self.syncing_activity_users.lock().await.insert(user_id)
     }
 
-    pub async fn mark_activities_sync_finished(&self, user_id: Uuid) {
-        let mut syncing = self.syncing_activity_users.lock().await;
-        syncing.remove(&user_id);
-        drop(syncing);
-
-        let mut statuses = self.activity_sync_statuses.lock().await;
-        statuses.insert(user_id, ActivitiesSyncStatus::Finished);
+    /// Wait until no sync is running for the user, then take the sync lock.
+    pub async fn begin_activities_sync(&self, user_id: Uuid) {
+        while !self.try_begin_activities_sync(user_id).await {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
     }
 
-    pub async fn mark_activities_sync_failed(&self, user_id: Uuid, error: String) {
-        let mut syncing = self.syncing_activity_users.lock().await;
-        syncing.remove(&user_id);
-        drop(syncing);
-
-        let mut statuses = self.activity_sync_statuses.lock().await;
-        statuses.insert(user_id, ActivitiesSyncStatus::Failed(error));
+    pub async fn end_activities_sync(&self, user_id: Uuid) {
+        self.syncing_activity_users.lock().await.remove(&user_id);
     }
 
-    pub async fn get_activities_sync_status(&self, user_id: Uuid) -> (String, Option<String>) {
-        {
-            let syncing = self.syncing_activity_users.lock().await;
-            if syncing.contains(&user_id) {
-                return ("running".to_string(), None);
-            }
-        }
-
-        let statuses = self.activity_sync_statuses.lock().await;
-        match statuses.get(&user_id) {
-            Some(ActivitiesSyncStatus::Running) => ("running".to_string(), None),
-            Some(ActivitiesSyncStatus::Finished) => ("finished".to_string(), None),
-            Some(ActivitiesSyncStatus::Failed(err)) => ("failed".to_string(), Some(err.clone())),
-            None => ("idle".to_string(), None),
-        }
+    pub async fn is_activities_sync_running(&self, user_id: Uuid) -> bool {
+        self.syncing_activity_users.lock().await.contains(&user_id)
     }
 }
