@@ -257,6 +257,12 @@ impl StravaClient {
         if resp.status() == 429 {
             return Err(DomainError::StravaRateLimited);
         }
+        if resp.status() == 404 {
+            // Deleted on Strava, or no longer visible to this application.
+            return Err(DomainError::NotFound(format!(
+                "Strava activity {activity_id} not found"
+            )));
+        }
         if !resp.status().is_success() {
             let text = resp.text().await.unwrap_or_default();
             return Err(DomainError::StravaApi(format!(

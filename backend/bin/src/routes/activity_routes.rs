@@ -6,9 +6,7 @@ use uuid::Uuid;
 
 use crate::errors::AppError;
 use crate::helpers::activity_description::{build_activity_description, ActivityDescriptionMode};
-use crate::helpers::activity_sync_helper::{
-    spawn_post_sync_interval_parsing, sync_user_activities,
-};
+use crate::helpers::activity_sync_helper::{run_user_sync, SyncRun};
 use crate::helpers::strava_data_helper::{
     fetch_polyline, load_and_cache_laps, load_and_cache_streams,
 };
@@ -17,6 +15,9 @@ use crate::state::intervals::IntervalAlgorithmSelection;
 use crate::state::AppState;
 use domain::{ActivityTag, DomainError};
 
+/// Without `after`/`before`, reconciles from the durable checkpoint (with
+/// overlap). With a window, performs a bounded repair of that window without
+/// moving the checkpoint.
 #[derive(Deserialize)]
 pub struct SyncRequest {
     pub after: Option<i64>,
@@ -35,46 +36,65 @@ pub async fn sync_activities(
         body.before
     );
 
-    if !state.try_begin_activities_sync(user.user_id).await {
-        log::info!(
-            "Sync already running for user {}, returning early",
-            user.user_id
-        );
-        return Ok(HttpResponse::Ok().json(serde_json::json!({
-            "synced": 0,
-            "already_running": true,
-        })));
+    match run_user_sync(&state, user.user_id, body.after, body.before).await? {
+        SyncRun::AlreadyRunning => {
+            log::info!(
+                "Sync already running for user {}, returning early",
+                user.user_id
+            );
+            Ok(HttpResponse::Ok().json(serde_json::json!({
+                "synced": 0,
+                "already_running": true,
+            })))
+        }
+        SyncRun::Completed(outcome) => Ok(HttpResponse::Ok().json(serde_json::json!({
+            "synced": outcome.synced,
+            "deleted": outcome.deleted,
+        }))),
     }
-
-    let result = sync_user_activities(&state, user.user_id, body.after, body.before).await;
-    let outcome = match result {
-        Ok(outcome) => {
-            state.mark_activities_sync_finished(user.user_id).await;
-            outcome
-        }
-        Err(e) => {
-            state
-                .mark_activities_sync_failed(user.user_id, e.to_string())
-                .await;
-            return Err(AppError(e));
-        }
-    };
-
-    spawn_post_sync_interval_parsing(state.clone(), user.user_id, outcome.strava_ids);
-
-    Ok(HttpResponse::Ok().json(serde_json::json!({
-        "synced": outcome.synced,
-    })))
 }
 
+/// Sync status, from durable state so it survives restarts. Never includes
+/// credentials.
 pub async fn sync_status(
     state: web::Data<AppState>,
     user: AuthenticatedUser,
 ) -> Result<HttpResponse, AppError> {
-    let (status, error) = state.get_activities_sync_status(user.user_id).await;
+    let sync_state = state.storage.get_strava_sync_state(user.user_id).await?;
+    let backlog = match state.storage.get_strava_token(user.user_id).await {
+        Ok(token) => Some(
+            state
+                .storage
+                .get_strava_webhook_backlog(token.strava_athlete_id)
+                .await?,
+        ),
+        Err(_) => None,
+    };
+
+    let last_success_at = sync_state.as_ref().and_then(|s| s.last_success_at);
+    let last_error_at = sync_state.as_ref().and_then(|s| s.last_error_at);
+    let failed = last_error_at.is_some_and(|err_at| last_success_at.is_none_or(|ok| err_at > ok));
+
+    let (status, error) = if state.is_activities_sync_running(user.user_id).await {
+        ("running", None)
+    } else if failed {
+        (
+            "failed",
+            sync_state.as_ref().and_then(|s| s.last_error.clone()),
+        )
+    } else if last_success_at.is_some() {
+        ("finished", None)
+    } else {
+        ("idle", None)
+    };
+
     Ok(HttpResponse::Ok().json(serde_json::json!({
         "status": status,
         "error": error,
+        "last_success_at": last_success_at,
+        "reconciled_until": sync_state.as_ref().and_then(|s| s.reconciled_until),
+        "last_error_at": last_error_at,
+        "webhook_backlog": backlog,
     })))
 }
 

@@ -3,9 +3,10 @@ use chrono::{DateTime, Utc};
 use domain::invite_code::InviteCode;
 use domain::{
     Activity, ActivityLap, ActivityStream, ActivityTag, AthleteProfile, DomainError,
-    IdentityProfile, ModelCostTier, QuotaRequest, QuotaRequestStatus, RunningCoachMemory,
-    RunningCoachMessage, RunningCoachSettings, RunningCoachState, RunningStats, SessionStatus,
-    StravaToken, Training, TrainingInsight, TrainingSession, User,
+    IdentityProfile, ModelCostTier, QueuedStravaWebhookEvent, QuotaRequest, QuotaRequestStatus,
+    RunningCoachMemory, RunningCoachMessage, RunningCoachSettings, RunningCoachState, RunningStats,
+    SessionStatus, StravaSyncState, StravaToken, StravaWebhookBacklog, StravaWebhookEvent,
+    Training, TrainingInsight, TrainingSession, User,
 };
 use uuid::Uuid;
 
@@ -60,10 +61,14 @@ pub trait Storage: Send + Sync {
         strava_id: i64,
         user_id: Uuid,
     ) -> Result<Activity, DomainError>;
-    async fn get_latest_activity_start(
+    /// `(strava_id, created_at)` of every stored activity of the user whose
+    /// start date lies in `[from, to)` (`from = None` means unbounded).
+    async fn list_activity_strava_refs(
         &self,
         user_id: Uuid,
-    ) -> Result<Option<chrono::DateTime<chrono::Utc>>, DomainError>;
+        from: Option<DateTime<Utc>>,
+        to: Option<DateTime<Utc>>,
+    ) -> Result<Vec<(i64, DateTime<Utc>)>, DomainError>;
     async fn update_activity_tag(
         &self,
         id: Uuid,
@@ -71,6 +76,53 @@ pub trait Storage: Send + Sync {
         tag: ActivityTag,
     ) -> Result<(), DomainError>;
     async fn mark_streams_fetched(&self, activity_id: Uuid) -> Result<(), DomainError>;
+
+    // Strava sync recovery
+    /// Persist a webhook event. Returns `false` when the same event was
+    /// already queued (Strava redelivery).
+    async fn enqueue_strava_webhook_event(
+        &self,
+        event: &StravaWebhookEvent,
+    ) -> Result<bool, DomainError>;
+    /// Oldest pending event whose next attempt is due at `now`.
+    async fn next_due_strava_webhook_event(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<Option<QueuedStravaWebhookEvent>, DomainError>;
+    async fn complete_strava_webhook_event(&self, id: i64) -> Result<(), DomainError>;
+    /// Record a failed attempt. `retry_at = None` marks the event as
+    /// permanently failed.
+    async fn fail_strava_webhook_event_attempt(
+        &self,
+        id: i64,
+        error: &str,
+        retry_at: Option<DateTime<Utc>>,
+    ) -> Result<(), DomainError>;
+    async fn get_strava_webhook_backlog(
+        &self,
+        owner_id: i64,
+    ) -> Result<StravaWebhookBacklog, DomainError>;
+    /// Delete completed events processed before `before`. Returns the count.
+    async fn purge_completed_strava_webhook_events(
+        &self,
+        before: DateTime<Utc>,
+    ) -> Result<u64, DomainError>;
+    async fn get_strava_sync_state(
+        &self,
+        user_id: Uuid,
+    ) -> Result<Option<StravaSyncState>, DomainError>;
+    /// Record a successful reconciliation. The checkpoint only moves forward.
+    async fn record_strava_sync_success(
+        &self,
+        user_id: Uuid,
+        reconciled_until: DateTime<Utc>,
+    ) -> Result<(), DomainError>;
+    /// Record a failed synchronization without touching the checkpoint.
+    async fn record_strava_sync_failure(
+        &self,
+        user_id: Uuid,
+        error: &str,
+    ) -> Result<(), DomainError>;
 
     // Streams
     async fn store_streams(&self, streams: &[ActivityStream]) -> Result<(), DomainError>;
