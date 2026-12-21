@@ -207,19 +207,54 @@ pub async fn run_user_sync(
     if !app.try_begin_activities_sync(user_id).await {
         return Ok(SyncRun::AlreadyRunning);
     }
+    // Everything below, including recording the outcome, happens under the
+    // lock: Disconnect, deauthorization and activity webhooks take the same
+    // lock, so they never interleave with a sync's fetch-then-write.
+    let result = run_locked_sync(app, user_id, after, before).await;
+    app.end_activities_sync(user_id).await;
 
-    let result = if after.is_none() && before.is_none() {
+    let outcome = result?;
+    spawn_post_sync_interval_parsing(app.clone(), user_id, outcome.new_strava_ids.clone());
+    Ok(SyncRun::Completed(outcome))
+}
+
+/// Body of `run_user_sync`; the caller holds the per-user sync lock.
+async fn run_locked_sync(
+    app: &web::Data<AppState>,
+    user_id: Uuid,
+    after: Option<i64>,
+    before: Option<i64>,
+) -> Result<SyncOutcome, DomainError> {
+    // Disconnected (possibly while we waited): nothing to sync, and no
+    // state must be written for this user.
+    let token = app.storage.get_strava_token(user_id).await?;
+
+    let reconcile = after.is_none() && before.is_none();
+    let result = if reconcile {
         reconcile_user(app, user_id).await
     } else {
         sync_window(app, user_id, after, before).await
     };
-    app.end_activities_sync(user_id).await;
 
-    match result {
-        Ok(outcome) => {
-            spawn_post_sync_interval_parsing(app.clone(), user_id, outcome.new_strava_ids.clone());
-            Ok(SyncRun::Completed(outcome))
+    match &result {
+        Ok(_) if reconcile => {
+            // Strava is reachable again: give webhook events that exhausted
+            // their retries another attempt. This covers updates to activities
+            // older than the reconciliation overlap.
+            match app
+                .storage
+                .requeue_failed_strava_webhook_events(token.strava_athlete_id)
+                .await
+            {
+                Ok(0) => {}
+                Ok(n) => {
+                    log::info!("Requeued {n} failed webhook event(s) for user {user_id}");
+                    app.webhook_events.notify_one();
+                }
+                Err(e) => log::warn!("Could not requeue failed webhook events: {e}"),
+            }
         }
+        Ok(_) => {}
         Err(e) => {
             if let Err(store_err) = app
                 .storage
@@ -228,9 +263,9 @@ pub async fn run_user_sync(
             {
                 log::warn!("Could not record sync failure for user {user_id}: {store_err}");
             }
-            Err(e)
         }
     }
+    result
 }
 
 /// Run `run_user_sync` in the background, logging the result.

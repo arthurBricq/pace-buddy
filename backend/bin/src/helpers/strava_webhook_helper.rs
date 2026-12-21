@@ -114,47 +114,13 @@ async fn process_event(
     };
 
     match (event.object_type.as_str(), event.aspect_type.as_str()) {
-        ("activity", "create") | ("activity", "update") => {
-            log::info!(
-                "Webhook: syncing activity {} for user {}",
-                event.object_id,
-                user_id
-            );
-            let access_token =
-                get_valid_access_token(&app.storage, &app.strava_client, user_id).await?;
-            match app
-                .strava_client
-                .get_activity(&access_token, event.object_id)
-                .await
-            {
-                Ok(strava_activity) => {
-                    let domain_activity = strava_activity_to_domain(&strava_activity, user_id);
-                    app.storage.upsert_activities(&[domain_activity]).await?;
-                }
-                Err(DomainError::NotFound(_)) => {
-                    // Deleted (or made inaccessible) after this event was sent.
-                    log::info!(
-                        "Webhook: activity {} no longer exists on Strava, deleting locally",
-                        event.object_id
-                    );
-                    app.storage
-                        .delete_activity_by_strava_id(event.object_id, user_id)
-                        .await?;
-                }
-                Err(e) => return Err(e),
-            }
-            app.recompute_user_mas_from_races(user_id).await?;
-        }
-        ("activity", "delete") => {
-            log::info!(
-                "Webhook: deleting activity {} for user {}",
-                event.object_id,
-                user_id
-            );
-            app.storage
-                .delete_activity_by_strava_id(event.object_id, user_id)
-                .await?;
-            app.recompute_user_mas_from_races(user_id).await?;
+        ("activity", aspect @ ("create" | "update" | "delete")) => {
+            // Serialize with syncs: a reconciliation that listed this activity
+            // before the change must not write its stale copy afterwards.
+            app.begin_activities_sync(user_id).await;
+            let result = apply_activity_event(app, user_id, event.object_id, aspect).await;
+            app.end_activities_sync(user_id).await;
+            result?;
         }
         ("athlete", "update") => {
             let updates: HashMap<String, serde_json::Value> =
@@ -183,6 +149,53 @@ async fn process_event(
         }
     }
 
+    Ok(())
+}
+
+/// Apply an activity webhook. The caller holds the user's sync lock.
+async fn apply_activity_event(
+    app: &web::Data<AppState>,
+    user_id: uuid::Uuid,
+    strava_id: i64,
+    aspect: &str,
+) -> Result<(), DomainError> {
+    // The athlete may have been disconnected while we waited for the lock.
+    if let Err(DomainError::NotFound(_)) = app.storage.get_strava_token(user_id).await {
+        log::info!("Webhook: user {user_id} was disconnected, ignoring activity {strava_id}");
+        return Ok(());
+    }
+
+    if aspect == "delete" {
+        log::info!("Webhook: deleting activity {strava_id} for user {user_id}");
+        app.storage
+            .delete_activity_by_strava_id(strava_id, user_id)
+            .await?;
+    } else {
+        log::info!("Webhook: syncing activity {strava_id} for user {user_id}");
+        let access_token =
+            get_valid_access_token(&app.storage, &app.strava_client, user_id).await?;
+        match app
+            .strava_client
+            .get_activity(&access_token, strava_id)
+            .await
+        {
+            Ok(strava_activity) => {
+                let domain_activity = strava_activity_to_domain(&strava_activity, user_id);
+                app.storage.upsert_activities(&[domain_activity]).await?;
+            }
+            Err(DomainError::NotFound(_)) => {
+                // Deleted (or made inaccessible) after this event was sent.
+                log::info!(
+                    "Webhook: activity {strava_id} no longer exists on Strava, deleting locally"
+                );
+                app.storage
+                    .delete_activity_by_strava_id(strava_id, user_id)
+                    .await?;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    app.recompute_user_mas_from_races(user_id).await?;
     Ok(())
 }
 

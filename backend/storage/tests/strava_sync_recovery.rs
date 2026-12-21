@@ -345,3 +345,52 @@ async fn disconnect_clears_checkpoint_so_relink_reimports() {
     // The account itself is preserved.
     assert!(db.get_user_by_id(user.id).await.is_ok());
 }
+
+#[tokio::test]
+async fn failed_webhook_events_can_be_requeued_for_their_athlete_only() {
+    let t = open_db().await;
+    let db = &t.db;
+
+    db.enqueue_strava_webhook_event(&event(1, "update", 100))
+        .await
+        .unwrap();
+    let mut other = event(2, "update", 101);
+    other.owner_id = 7;
+    db.enqueue_strava_webhook_event(&other).await.unwrap();
+
+    // Exhaust both events.
+    for _ in 0..2 {
+        let q = db
+            .next_due_strava_webhook_event(Utc::now())
+            .await
+            .unwrap()
+            .unwrap();
+        db.fail_strava_webhook_event_attempt(q.id, "Strava 503", None)
+            .await
+            .unwrap();
+    }
+    assert_eq!(db.get_strava_webhook_backlog(42).await.unwrap().failed, 1);
+
+    assert_eq!(
+        db.requeue_failed_strava_webhook_events(42).await.unwrap(),
+        1
+    );
+
+    let requeued = db
+        .next_due_strava_webhook_event(Utc::now())
+        .await
+        .unwrap()
+        .expect("requeued event is due");
+    assert_eq!(requeued.event, event(1, "update", 100));
+    // The attempt count is kept, so the worker gives it one more try only.
+    assert_eq!(requeued.attempts, 1);
+    assert_eq!(
+        db.get_strava_webhook_backlog(42).await.unwrap(),
+        StravaWebhookBacklog {
+            pending: 1,
+            failed: 0
+        }
+    );
+    // The other athlete's failed event is untouched.
+    assert_eq!(db.get_strava_webhook_backlog(7).await.unwrap().failed, 1);
+}

@@ -98,6 +98,11 @@ pub trait Storage: Send + Sync {
         error: &str,
         retry_at: Option<DateTime<Utc>>,
     ) -> Result<(), DomainError>;
+    /// Make the athlete's permanently failed events due again. Their attempt
+    /// count is kept, so each requeue grants exactly one more attempt.
+    /// Returns the number of requeued events.
+    async fn requeue_failed_strava_webhook_events(&self, owner_id: i64)
+        -> Result<u64, DomainError>;
     async fn get_strava_webhook_backlog(
         &self,
         owner_id: i64,

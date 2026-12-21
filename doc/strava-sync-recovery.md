@@ -23,7 +23,8 @@ A single background worker processes due events in order:
 
 Each event re-reads the current state from Strava, so duplicate and out-of-order events are harmless. Failures
 (including Strava 429/5xx) are retried with exponential backoff (1, 2, 4 … 128 minutes, 8 attempts). Pending events
-survive restarts. Events that exhaust their retries are marked `failed`, and reconciliation covers them.
+survive restarts. Events that exhaust their retries are marked `failed`. After every successful reconciliation of
+that athlete they get one more attempt. This covers updates to activities older than the reconciliation overlap.
 Completed events are purged after 14 days.
 
 ### 2. Checkpointed reconciliation
@@ -56,7 +57,8 @@ A bounded repair of an older window is available with `POST /api/activities/sync
 `{"after": <epoch>, "before": <epoch>}`. It upserts and reconciles deletions within that window without moving the
 checkpoint.
 
-Only one sync runs per user at a time. Token refreshes are serialized and re-read the persisted token, so concurrent
+Only one sync runs per user at a time. Activity webhooks, deauthorization and Disconnect take the same per-user lock,
+so a sync that listed an activity can never write it back after a deletion or a disconnect. Token refreshes are serialized and re-read the persisted token, so concurrent
 callers never race on Strava's rotated refresh token.
 
 ### Webhook subscription

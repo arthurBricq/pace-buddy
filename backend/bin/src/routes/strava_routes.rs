@@ -384,8 +384,12 @@ pub async fn disconnect(
         log::warn!("Strava deauthorize API call failed (proceeding with local cleanup): {e}");
     }
 
-    // Delete all Strava-related data locally
-    state.storage.delete_strava_data(user.user_id).await?;
+    // Delete all Strava-related data locally. Wait for any running sync first
+    // so it cannot write activities back after the cleanup.
+    state.begin_activities_sync(user.user_id).await;
+    let result = state.storage.delete_strava_data(user.user_id).await;
+    state.end_activities_sync(user.user_id).await;
+    result?;
 
     log::info!("Strava disconnected for user {}", user.user_id);
     Ok(HttpResponse::Ok().json(serde_json::json!({ "status": "ok" })))

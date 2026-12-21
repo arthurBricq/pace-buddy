@@ -1534,6 +1534,23 @@ impl Storage for SqliteStorage {
         Ok(())
     }
 
+    async fn requeue_failed_strava_webhook_events(
+        &self,
+        owner_id: i64,
+    ) -> Result<u64, DomainError> {
+        let res = sqlx::query(
+            "UPDATE strava_webhook_events
+             SET status = 'pending', next_attempt_at = ?, processed_at = NULL
+             WHERE owner_id = ? AND status = 'failed'",
+        )
+        .bind(Utc::now().to_rfc3339())
+        .bind(owner_id)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| DomainError::Storage(format!("Failed to requeue webhook events: {e}")))?;
+        Ok(res.rows_affected())
+    }
+
     async fn get_strava_webhook_backlog(
         &self,
         owner_id: i64,
