@@ -3,10 +3,10 @@ use domain::DomainError;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use storage::Storage;
+use storage::{SqliteStorage, Storage};
 use uuid::Uuid;
 
-use super::{build_search_matches, parse_argument, serialize_match, AppCoachToolExecutor};
+use super::{build_search_matches, find_activities, parse_argument, serialize_match};
 
 #[derive(Debug, Deserialize, JsonSchema, CoachTool)]
 #[serde(deny_unknown_fields)]
@@ -24,7 +24,7 @@ pub(super) struct SearchSessions {
 }
 
 pub(super) async fn execute(
-    executor: &AppCoachToolExecutor,
+    storage: &SqliteStorage,
     user_id: Uuid,
     args: &Value,
 ) -> Result<String, DomainError> {
@@ -53,12 +53,7 @@ pub(super) async fn execute(
     );
 
     if let Ok(activity_id) = Uuid::parse_str(query) {
-        if let Ok(activity) = executor
-            .state
-            .storage
-            .get_activity(activity_id, user_id)
-            .await
-        {
+        if let Ok(activity) = storage.get_activity(activity_id, user_id).await {
             log::info!(
                 "Coach tool search_sessions user_id={} exact activity_id match activity_id={}",
                 user_id,
@@ -79,11 +74,7 @@ pub(super) async fn execute(
         );
     }
 
-    let activities = executor
-        .state
-        .storage
-        .get_activities(user_id, 500, 0)
-        .await?;
+    let activities = find_activities(storage, user_id, usize::MAX, |_| true).await?;
     let matches = build_search_matches(query, &activities, limit);
     log::info!(
         "Coach tool search_sessions user_id={} scanned={} matches={} ambiguous={}",
