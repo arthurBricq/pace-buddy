@@ -3,11 +3,12 @@ use domain::{ActivityTag, DomainError};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use storage::Storage;
+use storage::{SqliteStorage, Storage};
 use uuid::Uuid;
 
 use super::{
-    build_last_session_matches, parse_argument, trim_optional_string, AppCoachToolExecutor,
+    activity_matches_filters, build_last_session_matches, find_activities, parse_argument,
+    trim_optional_string,
 };
 
 #[derive(Debug, Deserialize, JsonSchema, CoachTool)]
@@ -28,7 +29,7 @@ pub(super) struct GetLastSessions {
 }
 
 pub(super) async fn execute(
-    executor: &AppCoachToolExecutor,
+    storage: &SqliteStorage,
     user_id: Uuid,
     args: &Value,
 ) -> Result<String, DomainError> {
@@ -36,9 +37,7 @@ pub(super) async fn execute(
     let limit = args.limit.unwrap_or(1).clamp(1, 20) as usize;
     let sport_type = trim_optional_string(args.sport_type);
     let tag = args.tag;
-    let settings = executor
-        .state
-        .storage
+    let settings = storage
         .get_or_create_running_coach_settings(user_id)
         .await?;
     log::info!(
@@ -51,15 +50,14 @@ pub(super) async fn execute(
         settings.consider_trail_runs_as_runs
     );
 
-    let activities = executor
-        .state
-        .storage
-        .get_activities(user_id, 500, 0)
-        .await?;
+    let activities = find_activities(storage, user_id, limit, |activity| {
+        activity_matches_filters(&settings, activity, sport_type.as_deref(), tag)
+    })
+    .await?;
     let matches =
         build_last_session_matches(&activities, &settings, limit, sport_type.as_deref(), tag);
     log::info!(
-        "Coach tool get_last_sessions user_id={} scanned={} matches={}",
+        "Coach tool get_last_sessions user_id={} candidates={} matches={}",
         user_id,
         activities.len(),
         matches.len()

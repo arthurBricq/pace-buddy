@@ -177,7 +177,7 @@ Input:
 Behavior:
 
 - If the query is an exact internal activity UUID and belongs to the user, it returns that one match.
-- Otherwise, it searches the latest 500 activities by name, tag, sport type, and date.
+- Otherwise, it searches all stored activities by name, tag, sport type, and date.
 
 Output match fields:
 
@@ -205,7 +205,7 @@ Input:
 
 Behavior:
 
-- Searches the latest 500 activities.
+- Searches all stored activities, newest first, until `limit` matches are found.
 - Sorts by `start_date` descending.
 - If `sport_type` is `Run`, `TrailRun` inclusion follows the coach setting.
 
@@ -227,7 +227,7 @@ Input:
 
 Behavior:
 
-- Searches the latest 500 activities in the inclusive UTC date range.
+- Searches all stored activities in the inclusive UTC date range.
 - Sorts by `start_date` descending.
 - If `sport_type` is `Run`, `TrailRun` inclusion follows the coach setting.
 

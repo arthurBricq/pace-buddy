@@ -3,12 +3,11 @@ use domain::{ActivityTag, DomainError};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use storage::Storage;
+use storage::{SqliteStorage, Storage};
 use uuid::Uuid;
 
 use super::{
-    build_time_range_matches, parse_argument, parse_yyyy_mm_dd, trim_optional_string,
-    AppCoachToolExecutor,
+    build_time_range_matches, parse_argument, parse_yyyy_mm_dd, trim_optional_string, utc_day_range,
 };
 
 #[derive(Debug, Deserialize, JsonSchema, CoachTool)]
@@ -33,7 +32,7 @@ pub(super) struct GetSessionsInTimeRange {
 }
 
 pub(super) async fn execute(
-    executor: &AppCoachToolExecutor,
+    storage: &SqliteStorage,
     user_id: Uuid,
     args: &Value,
 ) -> Result<String, DomainError> {
@@ -49,9 +48,7 @@ pub(super) async fn execute(
     let limit = args.limit.unwrap_or(10).clamp(1, 20) as usize;
     let sport_type = trim_optional_string(args.sport_type);
     let tag = args.tag;
-    let settings = executor
-        .state
-        .storage
+    let settings = storage
         .get_or_create_running_coach_settings(user_id)
         .await?;
     log::info!(
@@ -65,10 +62,9 @@ pub(super) async fn execute(
         settings.consider_trail_runs_as_runs
     );
 
-    let activities = executor
-        .state
-        .storage
-        .get_activities(user_id, 500, 0)
+    let (start_at, end_exclusive) = utc_day_range(start_date, end_date);
+    let activities = storage
+        .get_activities_in_range(user_id, start_at, end_exclusive)
         .await?;
     let matches = build_time_range_matches(
         &activities,

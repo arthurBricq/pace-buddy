@@ -1,6 +1,6 @@
 use actix_web::web;
 use async_trait::async_trait;
-use chrono::{Duration, NaiveDate, TimeZone, Utc};
+use chrono::{DateTime, Duration, NaiveDate, TimeZone, Utc};
 use coach_memory::CoachToolExecutor;
 use domain::{
     coach_sport_type_matches_filter, Activity, ActivityTag, DomainError, RunningCoachSettings,
@@ -9,6 +9,7 @@ use llm::{ToolCall, ToolDefinition};
 use schemars::{schema_for, JsonSchema};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use storage::{SqliteStorage, Storage};
 use uuid::Uuid;
 
 use crate::helpers::formatting::format_pace_from_activity;
@@ -100,13 +101,20 @@ impl CoachToolExecutor for AppCoachToolExecutor {
 
         match call.name.as_str() {
             <SearchSessions as CoachToolArgs>::NAME => {
-                search_sessions::execute(self, user_id, &call.arguments).await
+                search_sessions::execute(self.state.storage.as_ref(), user_id, &call.arguments)
+                    .await
             }
             <GetLastSessions as CoachToolArgs>::NAME => {
-                get_last_sessions::execute(self, user_id, &call.arguments).await
+                get_last_sessions::execute(self.state.storage.as_ref(), user_id, &call.arguments)
+                    .await
             }
             <GetSessionsInTimeRange as CoachToolArgs>::NAME => {
-                get_sessions_in_time_range::execute(self, user_id, &call.arguments).await
+                get_sessions_in_time_range::execute(
+                    self.state.storage.as_ref(),
+                    user_id,
+                    &call.arguments,
+                )
+                .await
             }
             <GetSessionDetail as CoachToolArgs>::NAME => {
                 get_session_detail::execute(self, user_id, &call.arguments).await
@@ -257,15 +265,34 @@ fn build_last_session_matches(
         .collect()
 }
 
-fn build_time_range_matches(
-    activities: &[Activity],
-    settings: &RunningCoachSettings,
-    start_date: NaiveDate,
-    end_date: NaiveDate,
-    limit: usize,
-    sport_type: Option<&str>,
-    tag: Option<ActivityTag>,
-) -> Vec<Value> {
+/// Newest-first activities of the user accepted by `keep`, paging through the
+/// whole history. Stops early once `max` activities have been kept.
+async fn find_activities(
+    storage: &SqliteStorage,
+    user_id: Uuid,
+    max: usize,
+    keep: impl Fn(&Activity) -> bool,
+) -> Result<Vec<Activity>, DomainError> {
+    const PAGE_SIZE: i64 = 200;
+    let mut kept = Vec::new();
+    let mut offset = 0;
+    loop {
+        let page = storage.get_activities(user_id, PAGE_SIZE, offset).await?;
+        let page_len = page.len();
+        kept.extend(page.into_iter().filter(|activity| keep(activity)));
+        if kept.len() >= max {
+            kept.truncate(max);
+            return Ok(kept);
+        }
+        if page_len < PAGE_SIZE as usize {
+            return Ok(kept);
+        }
+        offset += PAGE_SIZE;
+    }
+}
+
+/// `[start_date 00:00 UTC, end_date + 1 day 00:00 UTC)`.
+fn utc_day_range(start_date: NaiveDate, end_date: NaiveDate) -> (DateTime<Utc>, DateTime<Utc>) {
     let start_at = Utc.from_utc_datetime(
         &start_date
             .and_hms_opt(0, 0, 0)
@@ -276,6 +303,19 @@ fn build_time_range_matches(
             .and_hms_opt(0, 0, 0)
             .expect("midnight should be valid"),
     );
+    (start_at, end_exclusive)
+}
+
+fn build_time_range_matches(
+    activities: &[Activity],
+    settings: &RunningCoachSettings,
+    start_date: NaiveDate,
+    end_date: NaiveDate,
+    limit: usize,
+    sport_type: Option<&str>,
+    tag: Option<ActivityTag>,
+) -> Vec<Value> {
+    let (start_at, end_exclusive) = utc_day_range(start_date, end_date);
 
     let mut filtered: Vec<&Activity> = activities
         .iter()
@@ -1052,6 +1092,99 @@ mod tests {
         let _ = std::fs::remove_file(path);
         let _ = std::fs::remove_file(format!("{path}-wal"));
         let _ = std::fs::remove_file(format!("{path}-shm"));
+    }
+
+    // ---- Activity lookup tools over a history longer than one page ----
+
+    use super::{
+        get_last_sessions::execute as do_get_last_sessions,
+        get_sessions_in_time_range::execute as do_get_sessions_in_time_range,
+        search_sessions::execute as do_search_sessions,
+    };
+
+    /// 600 recent easy runs, plus one race far older than all of them.
+    async fn seed_long_history(db: &SqliteStorage, user_id: Uuid) -> chrono::DateTime<Utc> {
+        let old_race_date = Utc::now() - Duration::days(800);
+        let mut activities: Vec<Activity> = (0..600)
+            .map(|i| {
+                sample_activity_with_start_date(
+                    "Easy run",
+                    Utc::now() - Duration::hours(i + 1),
+                    ActivityTag::Normal,
+                    "Run",
+                )
+            })
+            .collect();
+        activities.push(sample_activity_with_start_date(
+            "Old marathon",
+            old_race_date,
+            ActivityTag::Race,
+            "Run",
+        ));
+        for (i, activity) in activities.iter_mut().enumerate() {
+            activity.user_id = user_id;
+            activity.strava_id = i as i64 + 1;
+        }
+        db.upsert_activities(&activities).await.expect("upsert");
+        old_race_date
+    }
+
+    fn match_names(out: &str) -> Vec<String> {
+        let payload: serde_json::Value = serde_json::from_str(out).unwrap();
+        payload["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["name"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn get_sessions_in_time_range_finds_sessions_older_than_recent_history() {
+        let (db, user, path) = fresh_storage_and_user().await;
+        let race_date = seed_long_history(&db, user.id).await;
+        let day = race_date.format("%Y-%m-%d").to_string();
+
+        let out = do_get_sessions_in_time_range(
+            &db,
+            user.id,
+            &json!({ "start_date": day, "end_date": day }),
+        )
+        .await
+        .expect("time range");
+
+        assert_eq!(match_names(&out), vec!["Old marathon"]);
+        cleanup(&path);
+    }
+
+    #[tokio::test]
+    async fn search_sessions_finds_sessions_older_than_recent_history() {
+        let (db, user, path) = fresh_storage_and_user().await;
+        seed_long_history(&db, user.id).await;
+
+        let out = do_search_sessions(&db, user.id, &json!({ "query": "marathon" }))
+            .await
+            .expect("search");
+
+        assert_eq!(match_names(&out), vec!["Old marathon"]);
+        cleanup(&path);
+    }
+
+    #[tokio::test]
+    async fn get_last_sessions_finds_filtered_sessions_older_than_recent_history() {
+        let (db, user, path) = fresh_storage_and_user().await;
+        seed_long_history(&db, user.id).await;
+
+        let out = do_get_last_sessions(&db, user.id, &json!({ "tag": "race" }))
+            .await
+            .expect("last sessions");
+        assert_eq!(match_names(&out), vec!["Old marathon"]);
+
+        let out = do_get_last_sessions(&db, user.id, &json!({ "limit": 3 }))
+            .await
+            .expect("last sessions");
+        assert_eq!(match_names(&out), vec!["Easy run"; 3]);
+        cleanup(&path);
     }
 
     fn valid_intervals_payload() -> serde_json::Value {
