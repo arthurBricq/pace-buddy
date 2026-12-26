@@ -19,6 +19,10 @@ pub const RECONCILE_OVERLAP_DAYS: i64 = 30;
 /// How often every linked athlete is reconciled in the background.
 pub const RECONCILE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(6 * 60 * 60);
 
+/// How often failed syncs are retried between two periodic reconciliations.
+/// Strava's short-term rate limit resets every 15 minutes.
+const RECONCILE_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
 /// Delay before the first reconciliation after startup, so the HTTP server is
 /// up and webhook redeliveries can land first.
 const STARTUP_RECONCILE_DELAY: std::time::Duration = std::time::Duration::from_secs(30);
@@ -286,8 +290,9 @@ pub fn spawn_user_sync(app: web::Data<AppState>, user_id: Uuid) {
     });
 }
 
-/// Reconcile every athlete with a Strava link, one after the other.
-async fn reconcile_all_users(app: &web::Data<AppState>) {
+/// Reconcile every athlete with a Strava link, one after the other. With
+/// `only_failed`, only those whose latest sync failed.
+async fn reconcile_users(app: &web::Data<AppState>, only_failed: bool) {
     let users = match app.storage.list_users().await {
         Ok(users) => users,
         Err(e) => {
@@ -299,6 +304,14 @@ async fn reconcile_all_users(app: &web::Data<AppState>) {
     for user in users {
         if app.storage.get_strava_token(user.id).await.is_err() {
             continue;
+        }
+        if only_failed {
+            match app.storage.get_strava_sync_state(user.id).await {
+                Ok(Some(s)) if s.last_attempt_failed() => {
+                    log::info!("Retrying failed Strava sync for user {}", user.id)
+                }
+                _ => continue,
+            }
         }
         match run_user_sync(app, user.id, None, None).await {
             Ok(SyncRun::AlreadyRunning) => {}
@@ -325,16 +338,24 @@ async fn reconcile_all_users(app: &web::Data<AppState>) {
     }
 }
 
-/// Catch up shortly after startup, then reconcile periodically. This is the
-/// safety net for any downtime, lost webhook, or failed event.
+/// Catch up shortly after startup, then reconcile periodically, retrying
+/// failed syncs in between. This is the safety net for any downtime, lost
+/// webhook, or failed event.
 pub fn spawn_periodic_reconciliation(app: web::Data<AppState>) {
     tokio::spawn(async move {
         tokio::time::sleep(STARTUP_RECONCILE_DELAY).await;
-        let mut interval = tokio::time::interval(RECONCILE_INTERVAL);
+        let mut full = tokio::time::interval(RECONCILE_INTERVAL);
+        let mut retry = tokio::time::interval(RECONCILE_RETRY_INTERVAL);
+        retry.reset();
         loop {
-            interval.tick().await;
-            log::info!("Starting Strava reconciliation for all linked athletes");
-            reconcile_all_users(&app).await;
+            tokio::select! {
+                _ = full.tick() => {
+                    log::info!("Starting Strava reconciliation for all linked athletes");
+                    reconcile_users(&app, false).await;
+                    retry.reset();
+                }
+                _ = retry.tick() => reconcile_users(&app, true).await,
+            }
         }
     });
 }
@@ -349,7 +370,8 @@ pub fn spawn_periodic_reconciliation(app: web::Data<AppState>) {
 /// `resolve_intervals` short-circuits when an interval result is already
 /// cached, so re-syncing the same activity is essentially free. Older
 /// activities (not in `strava_ids`) get parsed lazily when the user opens
-/// their detail page.
+/// their detail page. So do the remaining ones when Strava's rate limit is
+/// reached: parsing stops there instead of competing with the next sync.
 pub fn spawn_post_sync_interval_parsing(
     app: web::Data<AppState>,
     user_id: Uuid,
@@ -386,6 +408,10 @@ pub fn spawn_post_sync_interval_parsing(
 
             match app.resolve_intervals(&activity, None, None).await {
                 Ok(_) => ok += 1,
+                Err(DomainError::StravaRateLimited) => {
+                    log::warn!("post-sync interval parsing stopped: Strava rate limit reached");
+                    break;
+                }
                 Err(e) => {
                     log::warn!(
                         "post-sync interval parse failed for activity {}: {}",

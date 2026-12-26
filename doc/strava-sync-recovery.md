@@ -50,6 +50,7 @@ webhook was missed.
 Reconciliation runs:
 
 - 30 seconds after startup, then every 6 hours, for every linked athlete.
+- Every 15 minutes for athletes whose latest sync failed, for example because of Strava's rate limit.
 - On every Strava login or link: a full import for a new account, an incremental catch-up otherwise.
 - From **Profile → Request Strava Resync** (`POST /api/activities/sync` with no body window).
 
@@ -97,7 +98,7 @@ destroying training history because of a transient problem. Remove it with **Dis
 ## Troubleshooting
 
 - **Activities missing after a long outage**: check the sync status. If it failed (for example after Strava rate
-  limiting), wait for the next periodic run or press **Request Strava Resync**.
+  limiting), wait for the next retry (within 15 minutes) or press **Request Strava Resync**.
 - **Something older than 30 days before the checkpoint looks wrong**: run a bounded repair with an explicit
   `after`/`before` window.
 - **Force a full re-check of one athlete**: delete their checkpoint row

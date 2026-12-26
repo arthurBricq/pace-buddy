@@ -48,3 +48,11 @@ pub struct StravaSyncState {
     pub last_error: Option<String>,
     pub last_error_at: Option<DateTime<Utc>>,
 }
+
+impl StravaSyncState {
+    /// Whether the latest attempt failed, i.e. nothing succeeded since.
+    pub fn last_attempt_failed(&self) -> bool {
+        self.last_error_at
+            .is_some_and(|err_at| self.last_success_at.is_none_or(|ok| err_at > ok))
+    }
+}
