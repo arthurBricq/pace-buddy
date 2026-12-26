@@ -13,30 +13,28 @@ const coachPreview = [
 const modelGroups = [
   {
     provider: 'OpenAI',
-    models: ['openai/gpt-5.4', 'openai/gpt-5.3-chat', 'openai/gpt-5.2', 'openai/gpt-5-mini'],
+    models: ['openai/gpt-5.6-terra', 'openai/gpt-5.6-luna', 'openai/gpt-5.5', 'openai/gpt-5.4', 'openai/gpt-5-mini'],
   },
   {
     provider: 'Anthropic',
     models: [
+      'anthropic/claude-fable-5',
+      'anthropic/claude-opus-5',
+      'anthropic/claude-sonnet-5',
       'anthropic/claude-opus-4.5',
       'anthropic/claude-sonnet-4.5',
-      'anthropic/claude-haiku-4.5',
-      'anthropic/claude-sonnet-4',
     ],
   },
   {
     provider: 'Google',
     models: [
+      'google/gemini-3.7-flash',
       'google/gemini-3.1-pro-preview',
-      'google/gemini-3-pro-preview',
-      'google/gemini-3-flash-preview',
-      'google/gemini-2.5-flash',
-      'google/gemini-2.5-flash-lite',
     ],
   },
   {
     provider: 'DeepSeek + xAI',
-    models: ['deepseek/deepseek-v3.2', 'x-ai/grok-code-fast-1'],
+    models: ['deepseek/deepseek-v4-pro', 'deepseek/deepseek-v4-flash', 'deepseek/deepseek-v3.2', 'x-ai/grok-4.6', 'x-ai/grok-4.20'],
   },
 ];
 

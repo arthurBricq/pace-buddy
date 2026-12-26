@@ -1605,7 +1605,7 @@ mod tests {
         // Model under test. Swap this string to validate other models;
         // intentionally NOT bound to `domain::DEFAULT_COACH_MODEL` so a
         // production default change doesn't silently retarget the test.
-        const MODEL_UNDER_TEST: &str = "openai/gpt-5.3-chat";
+        const MODEL_UNDER_TEST: &str = "openai/gpt-5.6-terra";
 
         let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let key_path = manifest_dir
