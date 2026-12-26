@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { useSearchParams, Link } from 'react-router-dom';
 import { getProfile, getQuotaStatus, requestQuota } from '../api/auth';
-import { syncActivities } from '../api/activities';
+import { getActivitiesSyncStatus, syncActivities, type ActivitiesSyncStatus } from '../api/activities';
 import { getStravaStatus, getStravaLink, disconnectStrava } from '../api/strava';
 import type { ProfileResponse, QuotaStatus, RunningStats, StravaStatus } from '../types';
 import Navbar from '../components/Navbar';
@@ -97,6 +97,7 @@ export default function ProfilePage() {
   const [error, setError] = useState(searchParams.get('error') || '');
   const [resyncing, setResyncing] = useState(false);
   const [resyncNotice, setResyncNotice] = useState('');
+  const [syncStatus, setSyncStatus] = useState<ActivitiesSyncStatus | null>(null);
   const [quotaRequesting, setQuotaRequesting] = useState(false);
   const [quotaNotice, setQuotaNotice] = useState('');
   const [quotaError, setQuotaError] = useState('');
@@ -109,10 +110,12 @@ export default function ProfilePage() {
       }),
       getStravaStatus().catch(() => null),
       getQuotaStatus().catch(() => null),
-    ]).then(([p, s, q]) => {
+      getActivitiesSyncStatus().catch(() => null),
+    ]).then(([p, s, q, sync]) => {
       setProfile(p);
       setStravaStatus(s);
       setQuotaStatus(q);
+      setSyncStatus(sync);
     }).finally(() => setLoading(false));
   }, []);
 
@@ -144,12 +147,14 @@ export default function ProfilePage() {
       if (result.already_running) {
         setResyncNotice('A Strava sync is already running in the background.');
       } else {
-        setResyncNotice(`Strava resync requested. ${result.synced} activity(ies) synchronized.`);
+        const deleted = result.deleted ? `, ${result.deleted} removed` : '';
+        setResyncNotice(`Strava resync done. ${result.synced} activity(ies) checked${deleted}.`);
       }
     } catch (err) {
       setError(errorMessage(err, 'Failed to request Strava resync'));
     } finally {
       setResyncing(false);
+      getActivitiesSyncStatus().then(setSyncStatus).catch(() => {});
     }
   };
 
@@ -384,6 +389,28 @@ export default function ProfilePage() {
                   {resyncing ? 'Requesting resync...' : 'Request Strava Resync'}
                 </button>
               </div>
+              {syncStatus && (
+                <div className="text-xs text-gray-500 space-y-1">
+                  <p>
+                    Last successful Strava sync:{' '}
+                    {syncStatus.last_success_at
+                      ? new Date(syncStatus.last_success_at).toLocaleString()
+                      : 'never'}
+                  </p>
+                  {syncStatus.status === 'failed' && syncStatus.error && (
+                    <p className="text-red-600">Last sync attempt failed: {syncStatus.error}</p>
+                  )}
+                  {syncStatus.webhook_backlog && syncStatus.webhook_backlog.pending > 0 && (
+                    <p>{syncStatus.webhook_backlog.pending} Strava update(s) waiting to be processed.</p>
+                  )}
+                  {syncStatus.webhook_backlog && syncStatus.webhook_backlog.failed > 0 && (
+                    <p>
+                      {syncStatus.webhook_backlog.failed} Strava update(s) could not be processed; the next
+                      resync will repair them.
+                    </p>
+                  )}
+                </div>
+              )}
             </div>
           ) : (
             <div className="space-y-4">

@@ -3,9 +3,10 @@ use chrono::{DateTime, Utc};
 use domain::invite_code::InviteCode;
 use domain::{
     Activity, ActivityLap, ActivityStream, ActivityTag, AthleteProfile, DomainError,
-    IdentityProfile, ModelCostCategory, ModelCostTier, QuotaRequest, QuotaRequestStatus,
-    RunningCoachMemory, RunningCoachMemoryData, RunningCoachMessage, RunningCoachSettings,
-    RunningCoachState, RunningStats, SessionStatus, SessionType, StravaToken, Training,
+    IdentityProfile, ModelCostCategory, ModelCostTier, QueuedStravaWebhookEvent, QuotaRequest,
+    QuotaRequestStatus, RunningCoachMemory, RunningCoachMemoryData, RunningCoachMessage,
+    RunningCoachSettings, RunningCoachState, RunningStats, SessionStatus, SessionType,
+    StravaSyncState, StravaToken, StravaWebhookBacklog, StravaWebhookEvent, Training,
     TrainingInsight, TrainingSession, User,
 };
 use sqlx::sqlite::{SqlitePool, SqlitePoolOptions, SqliteRow};
@@ -470,6 +471,58 @@ impl SqliteStorage {
         .await
         .map_err(|e| {
             DomainError::Storage(format!("Failed to create model_cost_tiers table: {e}"))
+        })?;
+
+        // Durable Strava webhook queue. Events are inserted before the webhook
+        // is acknowledged; the UNIQUE key deduplicates Strava redeliveries.
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS strava_webhook_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                object_type TEXT NOT NULL,
+                object_id INTEGER NOT NULL,
+                aspect_type TEXT NOT NULL,
+                owner_id INTEGER NOT NULL,
+                event_time INTEGER NOT NULL,
+                updates_json TEXT NOT NULL DEFAULT '{}',
+                status TEXT NOT NULL DEFAULT 'pending',
+                attempts INTEGER NOT NULL DEFAULT 0,
+                next_attempt_at TEXT NOT NULL,
+                last_error TEXT,
+                received_at TEXT NOT NULL,
+                processed_at TEXT,
+                UNIQUE(object_type, object_id, aspect_type, owner_id, event_time)
+            )",
+        )
+        .execute(pool)
+        .await
+        .map_err(|e| {
+            DomainError::Storage(format!("Failed to create strava_webhook_events table: {e}"))
+        })?;
+
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS idx_strava_webhook_events_due
+             ON strava_webhook_events(status, next_attempt_at)",
+        )
+        .execute(pool)
+        .await
+        .map_err(|e| {
+            DomainError::Storage(format!("Failed to create strava_webhook_events index: {e}"))
+        })?;
+
+        // Per-user reconciliation checkpoint, independent of activity dates.
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS strava_sync_state (
+                user_id TEXT PRIMARY KEY NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                reconciled_until TEXT,
+                last_success_at TEXT,
+                last_error TEXT,
+                last_error_at TEXT
+            )",
+        )
+        .execute(pool)
+        .await
+        .map_err(|e| {
+            DomainError::Storage(format!("Failed to create strava_sync_state table: {e}"))
         })?;
 
         Ok(())
@@ -1113,29 +1166,40 @@ impl Storage for SqliteStorage {
             None => return Ok(()), // Activity doesn't exist locally, nothing to delete
         };
 
+        // One transaction so an interruption never leaves half-deleted data.
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| DomainError::Storage(format!("Failed to begin transaction: {e}")))?;
+
         // Delete streams/laps
         sqlx::query("DELETE FROM activity_streams WHERE activity_id = ?")
             .bind(&activity_id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .map_err(|e| DomainError::Storage(format!("Failed to delete streams: {e}")))?;
         sqlx::query("DELETE FROM activity_laps WHERE activity_id = ?")
             .bind(&activity_id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .map_err(|e| DomainError::Storage(format!("Failed to delete laps: {e}")))?;
         sqlx::query("DELETE FROM activity_interval_results WHERE activity_id = ?")
             .bind(&activity_id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .map_err(|e| DomainError::Storage(format!("Failed to delete interval result: {e}")))?;
 
         // Delete the activity
         sqlx::query("DELETE FROM activities WHERE id = ?")
             .bind(&activity_id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .map_err(|e| DomainError::Storage(format!("Failed to delete activity: {e}")))?;
+
+        tx.commit()
+            .await
+            .map_err(|e| DomainError::Storage(format!("Failed to commit activity delete: {e}")))?;
 
         Ok(())
     }
@@ -1179,6 +1243,13 @@ impl Storage for SqliteStorage {
             .execute(&self.pool)
             .await
             .map_err(|e| DomainError::Storage(format!("Failed to delete strava token: {e}")))?;
+
+        // Forget the reconciliation checkpoint so a later re-link re-imports.
+        sqlx::query("DELETE FROM strava_sync_state WHERE user_id = ?")
+            .bind(&uid)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| DomainError::Storage(format!("Failed to delete sync state: {e}")))?;
 
         Ok(())
     }
@@ -1337,22 +1408,259 @@ impl Storage for SqliteStorage {
         row_to_activity(&row)
     }
 
-    async fn get_latest_activity_start(
+    async fn list_activity_strava_refs(
         &self,
         user_id: Uuid,
-    ) -> Result<Option<chrono::DateTime<chrono::Utc>>, DomainError> {
-        let row: Option<(String,)> = sqlx::query_as(
-            "SELECT start_date FROM activities WHERE user_id = ? ORDER BY start_date DESC LIMIT 1",
+        from: Option<DateTime<Utc>>,
+        to: Option<DateTime<Utc>>,
+    ) -> Result<Vec<(i64, DateTime<Utc>)>, DomainError> {
+        let rows: Vec<(i64, String, String)> = sqlx::query_as(
+            "SELECT strava_id, start_date, created_at FROM activities WHERE user_id = ?",
+        )
+        .bind(user_id.to_string())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| DomainError::Storage(format!("Failed to list activity refs: {e}")))?;
+
+        let mut refs = Vec::new();
+        for (strava_id, start_date, created_at) in rows {
+            let start = parse_datetime(&start_date)?;
+            if from.is_some_and(|f| start < f) || to.is_some_and(|t| start >= t) {
+                continue;
+            }
+            refs.push((strava_id, parse_datetime(&created_at)?));
+        }
+        Ok(refs)
+    }
+
+    // -----------------------------------------------------------------------
+    // Strava sync recovery
+    // -----------------------------------------------------------------------
+    async fn enqueue_strava_webhook_event(
+        &self,
+        event: &StravaWebhookEvent,
+    ) -> Result<bool, DomainError> {
+        let now = Utc::now().to_rfc3339();
+        let res = sqlx::query(
+            "INSERT OR IGNORE INTO strava_webhook_events (
+                object_type, object_id, aspect_type, owner_id, event_time,
+                updates_json, next_attempt_at, received_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&event.object_type)
+        .bind(event.object_id)
+        .bind(&event.aspect_type)
+        .bind(event.owner_id)
+        .bind(event.event_time)
+        .bind(&event.updates_json)
+        .bind(&now)
+        .bind(&now)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| DomainError::Storage(format!("Failed to enqueue webhook event: {e}")))?;
+
+        Ok(res.rows_affected() > 0)
+    }
+
+    async fn next_due_strava_webhook_event(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<Option<QueuedStravaWebhookEvent>, DomainError> {
+        let row = sqlx::query(
+            "SELECT id, attempts, object_type, object_id, aspect_type, owner_id, event_time, updates_json
+             FROM strava_webhook_events
+             WHERE status = 'pending' AND next_attempt_at <= ?
+             ORDER BY id ASC
+             LIMIT 1",
+        )
+        .bind(now.to_rfc3339())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| DomainError::Storage(format!("Failed to read webhook queue: {e}")))?;
+
+        Ok(row.map(|row| QueuedStravaWebhookEvent {
+            id: row.get("id"),
+            attempts: row.get("attempts"),
+            event: StravaWebhookEvent {
+                object_type: row.get("object_type"),
+                object_id: row.get("object_id"),
+                aspect_type: row.get("aspect_type"),
+                owner_id: row.get("owner_id"),
+                event_time: row.get("event_time"),
+                updates_json: row.get("updates_json"),
+            },
+        }))
+    }
+
+    async fn complete_strava_webhook_event(&self, id: i64) -> Result<(), DomainError> {
+        sqlx::query(
+            "UPDATE strava_webhook_events
+             SET status = 'done', processed_at = ?, last_error = NULL
+             WHERE id = ?",
+        )
+        .bind(Utc::now().to_rfc3339())
+        .bind(id)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| DomainError::Storage(format!("Failed to complete webhook event: {e}")))?;
+        Ok(())
+    }
+
+    async fn fail_strava_webhook_event_attempt(
+        &self,
+        id: i64,
+        error: &str,
+        retry_at: Option<DateTime<Utc>>,
+    ) -> Result<(), DomainError> {
+        let now = Utc::now();
+        let (status, next_attempt_at, processed_at) = match retry_at {
+            Some(at) => ("pending", at.to_rfc3339(), None),
+            None => ("failed", now.to_rfc3339(), Some(now.to_rfc3339())),
+        };
+        sqlx::query(
+            "UPDATE strava_webhook_events
+             SET status = ?, attempts = attempts + 1, last_error = ?,
+                 next_attempt_at = ?, processed_at = ?
+             WHERE id = ?",
+        )
+        .bind(status)
+        .bind(error)
+        .bind(next_attempt_at)
+        .bind(processed_at)
+        .bind(id)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| DomainError::Storage(format!("Failed to update webhook event: {e}")))?;
+        Ok(())
+    }
+
+    async fn requeue_failed_strava_webhook_events(
+        &self,
+        owner_id: i64,
+    ) -> Result<u64, DomainError> {
+        let res = sqlx::query(
+            "UPDATE strava_webhook_events
+             SET status = 'pending', next_attempt_at = ?, processed_at = NULL
+             WHERE owner_id = ? AND status = 'failed'",
+        )
+        .bind(Utc::now().to_rfc3339())
+        .bind(owner_id)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| DomainError::Storage(format!("Failed to requeue webhook events: {e}")))?;
+        Ok(res.rows_affected())
+    }
+
+    async fn get_strava_webhook_backlog(
+        &self,
+        owner_id: i64,
+    ) -> Result<StravaWebhookBacklog, DomainError> {
+        let (pending, failed): (i64, i64) = sqlx::query_as(
+            "SELECT
+                COALESCE(SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END), 0)
+             FROM strava_webhook_events
+             WHERE owner_id = ?",
+        )
+        .bind(owner_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| DomainError::Storage(format!("Failed to count webhook backlog: {e}")))?;
+
+        Ok(StravaWebhookBacklog { pending, failed })
+    }
+
+    async fn purge_completed_strava_webhook_events(
+        &self,
+        before: DateTime<Utc>,
+    ) -> Result<u64, DomainError> {
+        let res = sqlx::query(
+            "DELETE FROM strava_webhook_events WHERE status = 'done' AND processed_at < ?",
+        )
+        .bind(before.to_rfc3339())
+        .execute(&self.pool)
+        .await
+        .map_err(|e| DomainError::Storage(format!("Failed to purge webhook events: {e}")))?;
+        Ok(res.rows_affected())
+    }
+
+    async fn get_strava_sync_state(
+        &self,
+        user_id: Uuid,
+    ) -> Result<Option<StravaSyncState>, DomainError> {
+        let row: Option<(
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        )> = sqlx::query_as(
+            "SELECT reconciled_until, last_success_at, last_error, last_error_at
+                 FROM strava_sync_state WHERE user_id = ?",
         )
         .bind(user_id.to_string())
         .fetch_optional(&self.pool)
         .await
-        .map_err(|e| DomainError::Storage(format!("Failed to get latest activity: {e}")))?;
+        .map_err(|e| DomainError::Storage(format!("Failed to get sync state: {e}")))?;
 
-        match row {
-            Some((date_str,)) => Ok(Some(parse_datetime(&date_str)?)),
-            None => Ok(None),
-        }
+        let Some((reconciled_until, last_success_at, last_error, last_error_at)) = row else {
+            return Ok(None);
+        };
+        Ok(Some(StravaSyncState {
+            user_id,
+            reconciled_until: reconciled_until
+                .as_deref()
+                .map(parse_datetime)
+                .transpose()?,
+            last_success_at: last_success_at.as_deref().map(parse_datetime).transpose()?,
+            last_error,
+            last_error_at: last_error_at.as_deref().map(parse_datetime).transpose()?,
+        }))
+    }
+
+    async fn record_strava_sync_success(
+        &self,
+        user_id: Uuid,
+        reconciled_until: DateTime<Utc>,
+    ) -> Result<(), DomainError> {
+        // RFC 3339 strings in UTC compare lexicographically, so MAX() keeps
+        // the checkpoint monotonic even if two runs finish out of order.
+        sqlx::query(
+            "INSERT INTO strava_sync_state (user_id, reconciled_until, last_success_at)
+             VALUES (?, ?, ?)
+             ON CONFLICT(user_id) DO UPDATE SET
+                 reconciled_until = MAX(COALESCE(reconciled_until, ''), excluded.reconciled_until),
+                 last_success_at = excluded.last_success_at,
+                 last_error = NULL,
+                 last_error_at = NULL",
+        )
+        .bind(user_id.to_string())
+        .bind(reconciled_until.to_rfc3339())
+        .bind(Utc::now().to_rfc3339())
+        .execute(&self.pool)
+        .await
+        .map_err(|e| DomainError::Storage(format!("Failed to record sync success: {e}")))?;
+        Ok(())
+    }
+
+    async fn record_strava_sync_failure(
+        &self,
+        user_id: Uuid,
+        error: &str,
+    ) -> Result<(), DomainError> {
+        sqlx::query(
+            "INSERT INTO strava_sync_state (user_id, last_error, last_error_at)
+             VALUES (?, ?, ?)
+             ON CONFLICT(user_id) DO UPDATE SET
+                 last_error = excluded.last_error,
+                 last_error_at = excluded.last_error_at",
+        )
+        .bind(user_id.to_string())
+        .bind(error)
+        .bind(Utc::now().to_rfc3339())
+        .execute(&self.pool)
+        .await
+        .map_err(|e| DomainError::Storage(format!("Failed to record sync failure: {e}")))?;
+        Ok(())
     }
 
     async fn update_activity_tag(
@@ -2807,6 +3115,8 @@ impl SqliteStorage {
 
         // Drop child tables first, then parent tables.
         for table in [
+            "strava_webhook_events",
+            "strava_sync_state",
             "running_coach_messages",
             "running_coach_state",
             "running_coach_memory",

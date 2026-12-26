@@ -8,6 +8,7 @@ pub mod prescription;
 pub mod profile;
 pub mod quota;
 pub mod stats;
+pub mod strava_sync;
 pub mod strava_token;
 pub mod stream;
 pub mod training;
@@ -29,6 +30,9 @@ pub use prescription::{OpenBlock, Prescription, RecoveryBlock, Set, Target, Work
 pub use profile::{AthleteProfile, IdentityProfile};
 pub use quota::{QuotaRequest, QuotaRequestStatus};
 pub use stats::RunningStats;
+pub use strava_sync::{
+    QueuedStravaWebhookEvent, StravaSyncState, StravaWebhookBacklog, StravaWebhookEvent,
+};
 pub use strava_token::StravaToken;
 pub use stream::{ActivityStream, StreamType};
 pub use training::Training;
