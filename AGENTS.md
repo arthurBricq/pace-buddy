@@ -22,6 +22,21 @@ The old standalone "AI chat" feature has been removed. Do not reintroduce generi
 flows, or manual "add context to chat" panels unless the user explicitly asks for that feature again. New conversational
 work should build on the Running Coach.
 
+# Tracking Work
+
+Work is tracked on the [PaceBuddy Board](https://github.com/users/arthurBricq/projects/1).
+
+- **Main issues** ("Main issue: ...") describe one direction each. They are goals, not tasks: never implement one
+  directly. Read the parent main issue for context before starting a sub-issue.
+- New issues belong under the main issue they serve, as a sub-issue.
+- The board's `Status` is the only record of an issue's stage: Idea → Shaping → Ready → In progress → Review → Done.
+- Only start an issue on your own initiative when it is `Ready`; take the highest `Priority` first. In `Idea` and
+  `Shaping`, help with questions or prototypes, but leave the decision to me. A direct request from me always counts.
+- Move the issue to `In progress` when you start, and to `Review` when the pull request is open.
+- A pull request shows evidence that the change works (screenshots, example conversations, or test results) and lists
+  the design choices that deserve a review. Point out changes to login, data deletion, the database, or Strava sync.
+- I merge and deploy, unless I explicitly ask you to.
+
 # Features
 
 ## Running Coach
