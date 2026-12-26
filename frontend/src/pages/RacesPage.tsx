@@ -1,6 +1,6 @@
 import {useEffect, useMemo, useState} from 'react';
 import {Link} from 'react-router-dom';
-import {listActivities, updateActivityTag} from '../api/activities';
+import {listActivities, listRaces, updateActivityTag} from '../api/activities';
 import {getMAS, getMASEstimates, recomputeMAS, updateMAS} from '../api/auth';
 import { errorMessage } from '../api/client';
 import type {Activity, MASEstimate} from '../types';
@@ -34,12 +34,15 @@ export default function RacesPage() {
   const loadRaces = async () => {
     setLoading(true);
     try {
-      // Fetch activities and filter for races
+      // Races come from the backend so none are dropped, however old.
+      const races = await listRaces();
+
+      // Recent activities offered in the "Add Race Activity" picker
       const fetched: Activity[] = [];
       let offset = 0;
       const limit = 100;
 
-      // Fetch up to 500 activities to find all races
+      // Fetch up to 500 activities for the picker
       for (let i = 0; i < 5; i++) {
         const page = await listActivities(limit, offset);
         if (page.length === 0) break;
@@ -49,7 +52,6 @@ export default function RacesPage() {
       }
 
       setAllActivities(fetched);
-      const races = fetched.filter((a) => a.tag === 'race');
       setActivities(races);
     } catch (err: unknown) {
       setError(errorMessage(err, 'Failed to load races'));

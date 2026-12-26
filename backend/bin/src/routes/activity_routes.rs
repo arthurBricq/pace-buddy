@@ -7,6 +7,7 @@ use uuid::Uuid;
 use crate::errors::AppError;
 use crate::helpers::activity_description::{build_activity_description, ActivityDescriptionMode};
 use crate::helpers::activity_sync_helper::{run_user_sync, SyncRun};
+use crate::helpers::mas_estimator::list_race_activities;
 use crate::helpers::strava_data_helper::{
     fetch_polyline, load_and_cache_laps, load_and_cache_streams,
 };
@@ -125,6 +126,16 @@ pub async fn list_activities(
     log::debug!("Returning {} activities", activities.len());
 
     Ok(HttpResponse::Ok().json(activities))
+}
+
+/// All race-tagged activities, unpaginated, so older races are never dropped.
+pub async fn list_races(
+    state: web::Data<AppState>,
+    user: AuthenticatedUser,
+) -> Result<HttpResponse, AppError> {
+    log::debug!("GET /activities/races user={}", user.user_id);
+    let races = list_race_activities(state.storage.as_ref(), user.user_id).await?;
+    Ok(HttpResponse::Ok().json(races))
 }
 
 pub async fn get_activity(
