@@ -25,6 +25,10 @@ export async function listActivities(limit = 50, offset = 0) {
   return apiFetch<Activity[]>(`/activities?limit=${limit}&offset=${offset}`);
 }
 
+export async function listRaces() {
+  return apiFetch<Activity[]>('/activities/races');
+}
+
 export async function getActivity(id: string) {
   return apiFetch<ActivityDetail>(`/activities/${id}`);
 }
