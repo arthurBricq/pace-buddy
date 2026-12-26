@@ -74,7 +74,7 @@ pub async fn sync_status(
 
     let last_success_at = sync_state.as_ref().and_then(|s| s.last_success_at);
     let last_error_at = sync_state.as_ref().and_then(|s| s.last_error_at);
-    let failed = last_error_at.is_some_and(|err_at| last_success_at.is_none_or(|ok| err_at > ok));
+    let failed = sync_state.as_ref().is_some_and(|s| s.last_attempt_failed());
 
     let (status, error) = if state.is_activities_sync_running(user.user_id).await {
         ("running", None)
